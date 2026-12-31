@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
@@ -235,4 +236,127 @@ func TestRemoteMagpieSessionCapNotRetried(t *testing.T) {
 			}
 		})
 	}
+}
+
+// One streaming request through a Remote magpie whose upstream persists on
+// 503: once the remote pauses in its own patience loop and commits HTTP 200
+// with a keepalive, it must still name the provider it routed to
+// (providerHeader), and this magpie must read that header on the 200 stream
+// so it does not replay the remote's whole retry sequence (#12065).
+func TestRemoteMagpieRoutedStreamFailureNotAskedAgain(t *testing.T) {
+	t.Run("end_to_end", func(t *testing.T) {
+		fresh(t)
+		oldRetry, oldAfter, oldEvery, oldWatch := retryPause, keepHeldAfter, keepHeldEvery, watchEvery
+		retryPause = 40 * time.Millisecond
+		keepHeldAfter = 5 * time.Millisecond
+		keepHeldEvery = 10 * time.Millisecond
+		watchEvery = 5 * time.Millisecond
+		t.Cleanup(func() {
+			retryPause, keepHeldAfter, keepHeldEvery, watchEvery = oldRetry, oldAfter, oldEvery, oldWatch
+		})
+
+		var upstream atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			upstream.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"error":{"message":"temporary overload","type":"server_error"}}`)
+		}))
+		t.Cleanup(up.Close)
+
+		if err := provider.Save(provider.Provider{
+			ID: "fake", Name: "Fake", Key: "k",
+			Chat: up.URL + "/v1", Models: []string{"m1"}, Patience: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, secrets := newCaller(t, "Team")
+		inner := lanGuard(New().Handler())
+		var remoteAsked atomic.Int32
+		var remoteStatus atomic.Int32
+		var remoteProvider atomic.Value
+		remoteProvider.Store("")
+		var remoteBody atomic.Value
+		remoteBody.Store("")
+		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			remoteAsked.Add(1)
+			r.RemoteAddr = fromThere
+			rec := httptest.NewRecorder()
+			inner.ServeHTTP(rec, r)
+			res := rec.Result()
+			body, _ := io.ReadAll(res.Body)
+			remoteStatus.Store(int32(res.StatusCode))
+			remoteProvider.Store(res.Header.Get(providerHeader))
+			remoteBody.Store(string(body))
+			for k, vs := range res.Header {
+				w.Header()[k] = vs
+			}
+			w.WriteHeader(res.StatusCode)
+			w.Write(body)
+		}))
+		t.Cleanup(remote.Close)
+
+		if err := provider.Save(provider.Provider{
+			ID: "office", Name: "Office", Preset: provider.RemoteMagpiePreset,
+			Key: secrets[0], Chat: remote.URL + "/v1", Models: []string{"fake/m1"}, Patience: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"office/fake/m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		New().Handler().ServeHTTP(rec, req)
+
+		if got := remoteStatus.Load(); got != http.StatusOK {
+			t.Fatalf("remote status = %d, want 200 keepalive stream to exercise streamed error path (body=%q)", got, remoteBody.Load())
+		}
+		if got := remoteProvider.Load().(string); got != "fake" {
+			t.Errorf("remote 200 keepalive response %s = %q, want %q", providerHeader, got, "fake")
+		}
+		if n := remoteAsked.Load(); n != 1 {
+			t.Errorf("remote magpie was asked %d times for one streaming request (%d upstream calls), want 1", n, upstream.Load())
+		}
+		if !strings.Contains(rec.Body.String(), "temporary overload") {
+			t.Errorf("client body missing upstream error: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("streamed_error_with_provider_header", func(t *testing.T) {
+		fresh(t)
+		oldRetry := retryPause
+		retryPause = time.Millisecond
+		t.Cleanup(func() { retryPause = oldRetry })
+
+		var asked atomic.Int32
+		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			asked.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set(providerHeader, "fake")
+			w.WriteHeader(http.StatusOK)
+			io.WriteString(w, ": keepalive\ndata: {\"error\":{\"message\":\"Fake: temporary overload (HTTP 503, server_error)\",\"type\":\"api_error\"}}\n\n")
+		}))
+		t.Cleanup(remote.Close)
+
+		if err := provider.Save(provider.Provider{
+			ID: "office", Name: "Office", Preset: provider.RemoteMagpiePreset,
+			Key: "k", Chat: remote.URL + "/v1", Models: []string{"fake/m1"}, Patience: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"office/fake/m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		New().Handler().ServeHTTP(rec, req)
+
+		if n := asked.Load(); n != 1 {
+			t.Errorf("remote magpie was asked %d times after returning 200 SSE error with %s, want 1", n, providerHeader)
+		}
+		if !strings.Contains(rec.Body.String(), "temporary overload") {
+			t.Errorf("client body missing upstream error: %s", rec.Body.String())
+		}
+	})
 }

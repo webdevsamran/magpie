@@ -6904,7 +6904,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			ctx = withReplySink(ctx, c.p.ID, hw.heardUpstream)
 			if c.p.IsRemoteMagpie() {
 				// what its replies say of its own routing (Try.Remote)
-				ctx = withThereSink(ctx, c.p.ID, hw.setThere)
+				ctx = withThereSink(ctx, c.p.ID, hw.setThere, hw.setAnsweredThere)
 			}
 			if from != provider.Responses {
 				// the reasoning its calls carry that this one refused
@@ -8671,7 +8671,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 				skipped = append(skipped, c.label()+": "+call.Error)
 				rounds, busyNow = rounds+1, carriedOver(busyNow, next)
-				if pauseAlive(r.Context(), w, kept, streams, start, wait, readdressedOf(next)) {
+				if pauseAliveWith(r.Context(), w, kept, hw.routedNotes(), streams, start, wait, readdressedOf(next)) {
 					cands = append(cands[:i+1:i+1], next...)
 					continue
 				}

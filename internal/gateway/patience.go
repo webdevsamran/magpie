@@ -296,6 +296,12 @@ func minTime(a, b time.Time) time.Time {
 // a provider about to be asked again was saved at another address
 // (readdressedOf).
 func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, streams bool, start time.Time, d time.Duration, moved func() bool) bool {
+	return pauseAliveWith(ctx, w, kept, nil, streams, start, d, moved)
+}
+
+// pauseAliveWith is pauseAlive carrying magpie's routing notes from a try
+// that already routed so a keepalive committing HTTP 200 preserves them.
+func pauseAliveWith(ctx context.Context, w http.ResponseWriter, kept *keptAlive, notes http.Header, streams bool, start time.Time, d time.Duration, moved func() bool) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	edits := editsOf(moved)
@@ -306,6 +312,11 @@ func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, str
 	if streams && kept != nil && kept.proto != provider.Gemini {
 		hw = newHoldWriter(w, true)
 		hw.alive, hw.streams = kept, true
+		for _, k := range []string{providerHeader, modelHeader, routeHeader} {
+			if v := notes.Get(k); v != "" {
+				hw.note(k, v)
+			}
+		}
 	}
 	tick := time.NewTicker(min(watchEvery, max(d, time.Millisecond)))
 	defer tick.Stop()

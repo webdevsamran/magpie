@@ -4302,6 +4302,39 @@ func (h *holdWriter) unnote(k string) {
 	h.notes.Del(k)
 }
 
+// routedNotes returns magpie's routing headers noted on h so pauseAliveWith
+// preserves them if it commits a streaming keepalive before the next round.
+func (h *holdWriter) routedNotes() http.Header {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out http.Header
+	for _, k := range []string{providerHeader, modelHeader, routeHeader} {
+		if v := h.notes.Get(k); v != "" {
+			if out == nil {
+				out = http.Header{}
+			}
+			out.Set(k, v)
+		}
+	}
+	return out
+}
+
+// setAnsweredThere records the provider a Remote magpie named on its reply
+// (providerHeader) so routedThere treats a streamed error after HTTP 200
+// the same as an HTTP error status.
+func (h *holdWriter) setAnsweredThere(who string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.status != 0 {
+		return
+	}
+	if who != "" {
+		h.header.Set(answeredThereHeader, who)
+	} else {
+		h.header.Del(answeredThereHeader)
+	}
+}
+
 func (h *holdWriter) WriteHeader(code int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

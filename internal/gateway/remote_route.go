@@ -51,14 +51,15 @@ type thereSinkKey struct{}
 // thereSink takes what the replies of a try's Remote magpie say of its
 // routing: the provider the try is of, and what takes it.
 type thereSink struct {
-	id  string
-	put func(RemoteRoute)
+	id       string
+	put      func(RemoteRoute)
+	answered func(string)
 }
 
 // withThereSink is ctx whose requests to the Remote magpie id say what
 // its replies name of its routing to put (heardThere).
-func withThereSink(ctx context.Context, id string, put func(RemoteRoute)) context.Context {
-	return context.WithValue(ctx, thereSinkKey{}, thereSink{id: id, put: put})
+func withThereSink(ctx context.Context, id string, put func(RemoteRoute), answered func(string)) context.Context {
+	return context.WithValue(ctx, thereSinkKey{}, thereSink{id: id, put: put, answered: answered})
 }
 
 // heardThere tells the try of ctx the member and route a reply from p, a
@@ -80,6 +81,9 @@ func heardThere(ctx context.Context, p provider.Provider, h http.Header) {
 	}
 	if got.Model != "" || got.Route != 0 {
 		s.put(got)
+	}
+	if s.answered != nil {
+		s.answered(strings.TrimSpace(h.Get(providerHeader)))
 	}
 }
 
